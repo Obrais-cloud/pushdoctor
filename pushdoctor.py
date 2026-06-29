@@ -118,7 +118,8 @@ class Report:
     remote: Optional[Remote] = None
     findings: list[dict] = field(default_factory=list)
     fixes: list[str] = field(default_factory=list)
-    can_push: Optional[bool] = None  # None = unknown (e.g. --no-network)
+    can_push: Optional[bool] = None  # True=write confirmed, False=blocked, None=unverified
+    auth_reachable: Optional[bool] = None  # creds/anon reach the remote at all
     verdict: str = ""
 
     def add(self, level: str, msg: str, detail: str = "") -> None:
@@ -241,6 +242,7 @@ def check_https_github(rep: Report, path: str) -> None:
                 perm = ""
             if perm in ("WRITE", "MAINTAIN", "ADMIN"):
                 rep.add("ok", f"{gh_account} has {perm} access to {r.slug}")
+                rep.can_push = True  # confirmed write access
             elif perm:
                 rep.add(
                     "bad",
@@ -295,11 +297,12 @@ def check_ssh(rep: Report, no_network: bool) -> None:
     m = re.search(r"Hi (\S+?)!.*successfully authenticated", blob, re.S)
     if m:
         who = m.group(1)
-        rep.add("ok", f"SSH key authenticates to {host} as {who}")
-        rep.can_push = True  # auth works; write perms still repo-dependent
+        rep.add("ok", f"SSH key authenticates to {host} as {who} (write not verified)")
+        rep.auth_reachable = True  # auth works; write perms still repo-dependent
     elif "Permission denied" in blob:
         rep.add("bad", f"SSH key NOT registered with {host} (Permission denied)")
         rep.can_push = False
+        rep.auth_reachable = False
         rep.fix(f"cat ~/.ssh/id_ed25519.pub   # then add it at https://{host}/settings/keys")
     else:
         rep.add("warn", f"SSH probe inconclusive", blob.strip().splitlines()[-1] if blob.strip() else "")
@@ -319,14 +322,19 @@ def network_read_probe(rep: Report, no_network: bool) -> None:
         env={"GIT_TERMINAL_PROMPT": "0", "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o ConnectTimeout=8"},
     )
     if rc == 0:
-        rep.add("ok", "credentials reach the remote (ls-remote succeeded)")
-        if rep.can_push is None:
-            rep.can_push = True
+        # NOTE: read != write. Public repos allow anonymous read, so a passing
+        # ls-remote proves the remote is reachable, NOT that you can push.
+        rep.auth_reachable = True
+        if rep.remote and rep.remote.protocol == "https":
+            rep.add("ok", "remote reachable (ls-remote ok) — note: read access, not proof of write")
+        else:
+            rep.add("ok", "credentials reach the remote (ls-remote succeeded)")
     else:
         low = err.lower()
         if "could not read username" in low or "terminal prompts disabled" in low or "authentication failed" in low:
-            rep.add("bad", "no usable credentials for the remote", err.splitlines()[0] if err else "")
+            rep.add("bad", "no usable push credentials for the remote", err.splitlines()[0] if err else "")
             rep.can_push = False
+            rep.auth_reachable = False
             if r.protocol == "https" and r.is_github:
                 rep.fix("gh auth login -h github.com && gh auth setup-git")
                 rep.fix(f"# or switch to SSH:  git remote set-url {r.name} git@github.com:{r.slug}.git")
@@ -362,8 +370,15 @@ def decide(rep: Report) -> None:
             rep.verdict = "AUTH OK — nothing to push (up to date)"
     elif rep.can_push is False:
         rep.verdict = "BLOCKED — auth/permission problem (see fixes below)"
+    elif rep.auth_reachable is True:
+        # Remote is reachable but write access is unconfirmed (no valid gh perm
+        # check, or anonymous read on a public repo). Push may still be rejected.
+        suffix = f" ({rep.ahead} commit(s) waiting)" if rep.ahead else ""
+        rep.verdict = "REACHABLE — write access NOT verified; push may be rejected" + suffix
+        if rep.remote and rep.remote.is_github:
+            rep.fix("gh auth login -h github.com   # then re-run to confirm write access")
     else:
-        rep.verdict = "UNKNOWN — ran offline; couldn't verify auth (drop --no-network)"
+        rep.verdict = "UNKNOWN — couldn't verify auth (offline, or no usable credential)"
 
 
 # ─── rendering ─────────────────────────────────────────────────────────────--
@@ -440,6 +455,7 @@ def render_json(rep: Report) -> None:
         },
         "findings": rep.findings,
         "can_push": rep.can_push,
+        "auth_reachable": rep.auth_reachable,
         "verdict": rep.verdict,
         "fixes": rep.fixes,
     }
@@ -488,7 +504,12 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     decide(rep)
     (render_json if args.json else render_human)(rep)
-    return 0 if rep.can_push else 1
+    if rep.can_push is True:
+        return 0
+    if rep.can_push is False:
+        return 1
+    # unverified: reachable -> 0 (auth works, write caveat); offline/unknown -> 1
+    return 0 if rep.auth_reachable else 1
 
 
 if __name__ == "__main__":
