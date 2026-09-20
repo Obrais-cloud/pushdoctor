@@ -121,6 +121,7 @@ class Report:
     can_push: Optional[bool] = None  # True=write confirmed, False=blocked, None=unverified
     auth_reachable: Optional[bool] = None  # creds/anon reach the remote at all
     verdict: str = ""
+    jev: Optional[dict] = None  # Jev diagnosis of a real push error (--explain)
 
     def add(self, level: str, msg: str, detail: str = "") -> None:
         self.findings.append({"level": level, "msg": msg, "detail": detail})
@@ -381,6 +382,40 @@ def decide(rep: Report) -> None:
         rep.verdict = "UNKNOWN — couldn't verify auth (offline, or no usable credential)"
 
 
+# ─── Jev explanation (opt-in, --explain) ────────────────────────────────────-
+def explain_with_jev(rep: Report, path: str) -> None:
+    """When the deterministic verdict is inconclusive, capture a real push error
+    with `git push --dry-run` and let the shared Jev classifier name the cause.
+    Lazy-imports jevkit so the core tool stays stdlib/zero-dep unless --explain."""
+    r = rep.remote
+    if r is None or rep.detached:
+        return
+    branch = rep.branch
+    rc, out, err = run(
+        ["git", "-C", path, "push", "--dry-run", r.name, branch],
+        timeout=20,
+        env={"GIT_TERMINAL_PROMPT": "0",
+             "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o ConnectTimeout=8"},
+    )
+    blob = f"{out}\n{err}".strip()
+    if rc == 0:
+        rep.add("info", "git push --dry-run succeeded — no error text for Jev to explain")
+        return
+    try:
+        try:
+            import jevkit
+        except ImportError:
+            p = os.path.expanduser("~/typesafe-mcp")
+            if p not in sys.path:
+                sys.path.insert(0, p)
+            import jevkit
+        rep.jev = jevkit.classify_push_failure(blob)
+    except ImportError:
+        rep.add("warn", "--explain needs the shared 'jevkit' (expected in ~/typesafe-mcp)")
+    except Exception as e:  # network / API / key
+        rep.add("warn", f"--explain: Jev classification failed: {e}")
+
+
 # ─── rendering ─────────────────────────────────────────────────────────────--
 _GLYPH = {"ok": OK, "bad": BAD, "warn": WARN, "info": INFO}
 
@@ -432,6 +467,14 @@ def render_human(rep: Report) -> None:
         for cmd in rep.fixes:
             print(f"  {cyan(cmd)}")
 
+    if rep.jev:
+        j = rep.jev
+        conf = j["cause_confidence"]
+        print(bold("\nJev diagnosis") + dim("  (from git push --dry-run)"))
+        print(f"  cause     {bold(j['cause'])}  " + dim(f"(confidence {conf:.2f})"))
+        for cmd in j.get("fixes", []):
+            print(f"  {cyan(cmd)}")
+
 
 def render_json(rep: Report) -> None:
     r = rep.remote
@@ -458,6 +501,7 @@ def render_json(rep: Report) -> None:
         "auth_reachable": rep.auth_reachable,
         "verdict": rep.verdict,
         "fixes": rep.fixes,
+        "jev": rep.jev,
     }
     print(json.dumps(out, indent=2))
 
@@ -475,6 +519,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         "--no-network",
         action="store_true",
         help="skip network probes (offline; auth verdict becomes UNKNOWN)",
+    )
+    ap.add_argument(
+        "--explain",
+        action="store_true",
+        help="when the verdict is inconclusive, capture a real error via "
+             "`git push --dry-run` and classify its cause with Jev (needs jevkit)",
     )
     args = ap.parse_args(argv)
 
@@ -503,6 +553,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             network_read_probe(rep, args.no_network)
 
     decide(rep)
+    if args.explain and rep.verdict.startswith("UNKNOWN"):
+        explain_with_jev(rep, path)
     (render_json if args.json else render_human)(rep)
     if rep.can_push is True:
         return 0
